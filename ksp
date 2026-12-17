@@ -1,0 +1,292 @@
+import csv
+import math
+import os
+import sys
+import time
+from datetime import datetime
+
+import krpc
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+# ============================ НАСТРОЙКИ ============================
+GROUND_CLEARANCE_M = 2.0      # высота центра масс над грунтом на опорах, м
+LOG_INTERVAL_S = 0.02         # период записи телеметрии (один тик физики KSP)
+
+V_TOUCH = 1.5                 # целевая скорость касания, м/с
+PROFILE_FRACTION = 0.6        # доля запаса торможения, которую используем
+MIN_PROFILE_DECEL = 0.3       # нижняя граница торможения, м/с^2
+TAU_V = 1.5                   # постоянная времени вертикального контура, с
+TAU_H = 6.0                   # постоянная времени гашения горизонтальной скорости, с
+MAX_TILT_LOW_DEG = 15.0       # макс. наклон тяги у земли, градусы
+LOW_TILT_ALT = 300.0          # ниже этой высоты наклон ограничен, м
+THROTTLE_SLEW_PER_S = 2.0     # макс. скорость изменения тяги, доля/с
+GATE_COS_LOW = 0.80           # при худшем совпадении носа с целью тяга = 0
+GATE_COS_HIGH = 0.97          # при лучшем совпадении тяга полная
+MANUAL_THROTTLE_DELTA = 0.30  # сдвиг тяги в игре на столько отключает автопилот
+SAFE_TOUCH_SPEED = 3.0        # порог мягкой посадки, м/с
+OUTPUT_DIR = "reports"
+
+
+# ============================ МАТЕМАТИКА ============================
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def vlen(v):
+    return math.sqrt(sum(c * c for c in v))
+
+
+def vdot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def vunit(v):
+    n = vlen(v)
+    return None if n < 1e-9 else tuple(c / n for c in v)
+
+
+def gravity(body, mean_alt):
+    """g = mu / r^2 на текущей высоте."""
+    r = body.equatorial_radius + mean_alt
+    return body.gravitational_parameter / (r * r)
+
+
+def engine_info(engines):
+    """Название, тяга в вакууме и ISP каждого двигателя + суммарная тяга и общий ISP."""
+    rows = [(e.part.title, e.max_vacuum_thrust, e.vacuum_specific_impulse) for e in engines]
+    f_total = sum(r[1] for r in rows)
+    flow = sum(r[1] / r[2] for r in rows if r[2] > 0)
+    return rows, f_total, (f_total / flow if flow > 0 else 0.0)
+
+
+# ============================ НАВЕДЕНИЕ ============================
+def compute_command(h_eff, vu, vn, ve, g, m, f_cap):
+    """Тяга и направление тяги (вверх, север, восток). Вертикаль идёт по профилю
+    скорости от высоты, горизонтальная скорость гасится остатком тяги."""
+    result = {"throttle": 0.0, "direction": None, "phase": "ПАДЕНИЕ"}
+    if f_cap <= 0.0 or m <= 0.0:
+        return result
+    a_max = f_cap / m                                    # ускорение от тяги сейчас
+
+    a_prof = max(MIN_PROFILE_DECEL, PROFILE_FRACTION * (a_max - g))
+    v_target = -(V_TOUCH + math.sqrt(2.0 * a_prof * h_eff))
+    ff = a_prof * clamp(h_eff / 10.0, 0.0, 1.0)
+    a_z_cmd = ff + (v_target - vu) / TAU_V
+    tz = clamp(a_z_cmd + g, 0.0, a_max)                  # + g: компенсируем гравитацию
+
+    vh = math.hypot(vn, ve)
+    dir_n = dir_e = ah_cmd = 0.0
+    if vh > 0.05:
+        dir_n, dir_e = -vn / vh, -ve / vh
+        ah_cmd = vh / TAU_H
+    ah = min(ah_cmd, math.sqrt(max(a_max * a_max - tz * tz, 0.0)))
+    if h_eff < LOW_TILT_ALT:
+        ah = min(ah, math.tan(math.radians(MAX_TILT_LOW_DEG)) * tz)
+
+    a_vec = (tz, ah * dir_n, ah * dir_e)
+    mag = vlen(a_vec)
+    if mag < 0.05:
+        return result
+    result["throttle"] = clamp(mag / a_max, 0.0, 1.0)
+    result["direction"] = vunit(a_vec)
+    result["phase"] = "ПОСАДКА" if h_eff < 100.0 else "ТОРМОЖЕНИЕ"
+    return result
+
+
+# ============================ ПОЛЁТ ============================
+def fly(conn, vessel, body, flight, engines):
+    sc = conn.space_center
+    control = vessel.control
+    surf = vessel.surface_reference_frame     # оси: вверх, север, восток
+    body_rf = body.reference_frame
+
+    control.throttle = 0.0
+    for e in engines:
+        e.active = True
+    control.sas = False
+    ap = vessel.auto_pilot
+    ap.reference_frame = surf
+    ap.target_direction = (1.0, 0.0, 0.0)
+    ap.engage()
+
+    ut = conn.add_stream(getattr, sc, "ut")
+    alt = conn.add_stream(getattr, flight, "surface_altitude")
+    mean_alt = conn.add_stream(getattr, flight, "mean_altitude")
+    vspd = conn.add_stream(getattr, flight, "vertical_speed")
+    hspd = conn.add_stream(getattr, flight, "horizontal_speed")
+    vel_body = conn.add_stream(getattr, flight, "velocity")
+    mass = conn.add_stream(getattr, vessel, "mass")
+    avail = conn.add_stream(getattr, vessel, "available_thrust")
+    thrust = conn.add_stream(getattr, vessel, "thrust")
+    max_thrust = conn.add_stream(getattr, vessel, "max_thrust")
+    thr_read = conn.add_stream(getattr, control, "throttle")
+    situation = conn.add_stream(getattr, vessel, "situation")
+
+    res = {"rows": [], "t_start": ut(), "t_ign": None, "t_end": ut(),
+           "touch": None, "outcome": "прервано", "mass_end": mass()}
+    throttle_now = 0.0
+    last_set = None
+    last_log = -1e9
+    last_print = 0.0
+    last_ut = None
+    prev = None
+    landed = False
+    manual = False
+
+    print("\n=== СПУСК НАЧАТ ===")
+    try:
+        while True:
+            now_ut = ut()
+            # Работаем один раз на каждый тик игры (шаг физики 0.02 с).
+            if last_ut is not None and now_ut <= last_ut + 1e-6:
+                time.sleep(0.001)
+                continue
+            dt = clamp(now_ut - last_ut, 0.001, 0.5) if last_ut is not None else LOG_INTERVAL_S
+            last_ut = now_ut
+
+            # --- чтение состояния ---
+            h_raw = alt()
+            h_eff = max(h_raw - GROUND_CLEARANCE_M, 0.0)
+            m = mass()
+            g = gravity(body, mean_alt())
+            vb = vel_body()
+            speed = vlen(vb)
+            ub = vunit(vb)
+            if ub is None:
+                vu = vn = ve = 0.0
+            else:
+                d = sc.transform_direction(ub, body_rf, surf)   # скорость -> (вверх, север, восток)
+                vu, vn, ve = d[0] * speed, d[1] * speed, d[2] * speed
+            vz_s = vspd()
+            vh_s = hspd()
+            res["mass_end"] = m
+            res["t_end"] = now_ut
+
+            # --- остановка ---
+            if situation() == sc.VesselSituation.landed:
+                landed = True
+                res["touch"] = prev if prev is not None else (speed, vz_s, vh_s)
+                res["outcome"] = "посадка"
+                break
+            if last_set is not None and abs(thr_read() - last_set) > MANUAL_THROTTLE_DELTA:
+                manual = True
+                res["outcome"] = "ручное управление"
+                break
+
+            # --- команда ---
+            cmd = compute_command(h_eff, vu, vn, ve, g, m, avail())
+            direction = cmd["direction"]
+            if direction is None:                       # тяга не нужна: смотрим против скорости
+                direction = vunit((-vu, -vn, -ve)) if speed > 1.0 else (1.0, 0.0, 0.0)
+            cos_a = vdot(vessel.direction(surf), direction)
+            gate = clamp((cos_a - GATE_COS_LOW) / (GATE_COS_HIGH - GATE_COS_LOW), 0.0, 1.0)
+            step = THROTTLE_SLEW_PER_S * dt
+            throttle_now = clamp(cmd["throttle"] * gate, throttle_now - step, throttle_now + step)
+            if res["t_ign"] is None and throttle_now > 0.02:
+                res["t_ign"] = now_ut
+
+            ap.target_direction = direction
+            control.throttle = throttle_now
+            last_set = throttle_now
+
+            # --- телеметрия ---
+            if now_ut - last_log >= LOG_INTERVAL_S - 0.001:
+                thr_n = thrust()
+                mx = max_thrust()
+                pct = 100.0 * thr_n / mx if mx > 0 else 0.0
+                res["rows"].append([now_ut, h_raw, vz_s, vh_s, speed, m, thr_n / 1000.0, pct])
+                last_log = now_ut
+
+            if time.time() - last_print >= 1.0:
+                print(f"{cmd['phase']:<11} h={h_raw:8.1f} м  Vверт={vz_s:7.1f}  Vгор={vh_s:7.1f}  "
+                      f"m={m:7.1f} кг  тяга={throttle_now * 100:5.1f}%")
+                last_print = time.time()
+
+            prev = (speed, vz_s, vh_s)
+
+    except KeyboardInterrupt:
+        manual = True
+        res["outcome"] = "прервано (Ctrl+C)"
+    finally:
+        # Минимум безопасности: после выхода из цикла двигатели не должны остаться включёнными.
+        if not res["outcome"].startswith("ручное"):
+            control.throttle = 0.0
+        ap.disengage()
+        if landed:
+            for e in engines:
+                e.active = False
+        elif manual:
+            control.sas = True
+    return res
+
+
+# ============================ ОТЧЁТ ============================
+def write_outputs(rows, f_total, isp, mass0, dry, res):
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), OUTPUT_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    csv_path = os.path.join(out_dir, f"luna17_telemetry_{stamp}.csv")
+    txt_path = os.path.join(out_dir, f"luna17_report_{stamp}.txt")
+
+    # Время считается от включения двигателя (до него - отрицательное).
+    t_ref = res["t_ign"] if res["t_ign"] is not None else res["t_start"]
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["t_s", "altitude_m", "v_vertical_ms", "v_horizontal_ms",
+                    "v_total_ms", "mass_kg", "thrust_kN", "thrust_pct"])
+        for r in res["rows"]:
+            w.writerow([round(r[0] - t_ref, 3)] + [round(x, 3) for x in r[1:]])
+
+    L = ["ОТЧЁТ О СПУСКЕ - ЛУНА-17",
+         f"Дата: {datetime.now():%Y-%m-%d %H:%M:%S}",
+         f"Итог: {res['outcome']}", "",
+         "1. Двигатели (в вакууме)"]
+    for title, thrust_vac, isp_vac in rows:
+        L.append(f"   {title}: макс. тяга {thrust_vac / 1000:.2f} кН, ISP {isp_vac:.0f} с")
+    L.append(f"   Суммарно: {f_total / 1000:.2f} кН, эффективный ISP {isp:.1f} с")
+    L += ["", "2. Время",
+          f"   Общее время спуска: {res['t_end'] - res['t_start']:.1f} с"]
+    if res["t_ign"] is not None:
+        L.append(f"   От включения двигателей до конца: {res['t_end'] - res['t_ign']:.1f} с")
+    L += ["", "3. Скорость касания"]
+    if res["touch"] is not None:
+        sp, vz, vh = res["touch"]
+        verdict = "МЯГКАЯ посадка" if sp <= SAFE_TOUCH_SPEED else "ЖЁСТКАЯ посадка"
+        L.append(f"   Общая {sp:.2f} м/с (вертикальная {vz:.2f}, горизонтальная {vh:.2f}) - {verdict}")
+    else:
+        L.append("   Касание не зафиксировано.")
+    fuel0 = mass0 - dry
+    fuel1 = res["mass_end"] - dry
+    L += ["", "4. Топливо (масса минус сухая масса)",
+          f"   В начале {fuel0:.1f} кг | осталось {fuel1:.1f} кг | израсходовано {fuel0 - fuel1:.1f} кг"]
+
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(L))
+    print("\n" + "\n".join(L))
+    print(f"\nТелеметрия: {csv_path}\nОтчёт: {txt_path}")
+
+
+# ============================ ЗАПУСК ============================
+def main():
+    conn = krpc.connect(name="Luna-17 Autopilot")
+    sc = conn.space_center
+    vessel = sc.active_vessel
+    body = vessel.orbit.body
+    flight = vessel.flight(body.reference_frame)
+    engines = vessel.parts.engines
+
+    rows, f_total, isp = engine_info(engines)
+    mass0, dry = vessel.mass, vessel.dry_mass
+    print(f"Аппарат: {vessel.name} | тело: {body.name} | двигателей: {len(engines)}")
+    print(f"Высота {flight.surface_altitude:.0f} м | масса {mass0:.0f} кг | тяга {f_total / 1000:.1f} кН")
+    print("Сделайте быстрое сохранение (F5). Прервать: Ctrl+C или сдвиньте тягу в игре.")
+
+    if input("Введите LAND и нажмите Enter для старта: ").strip() == "LAND":
+        res = fly(conn, vessel, body, flight, engines)
+        write_outputs(rows, f_total, isp, mass0, dry, res)
+    conn.close()
+
+
+main()
